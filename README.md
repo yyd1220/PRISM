@@ -11,8 +11,9 @@ derived 80-job GPU-only Lingjun trace bundled in `traces/`.
 - An already configured NS-3 tree with the `ns3` launcher
 - `pip install -r requirements.txt`
 
-The default reproduction does not require Gurobi. It replays the paper's
-committed RollingHorizonPRISM schedules from `schedules/rolling_horizon/`.
+The default reproduction does not require Gurobi. It validates and replays the
+paper's committed RollingHorizonPRISM schedules from `schedules/rolling_horizon/`.
+Each schedule has a matching per-event solver metadata CSV in the same directory.
 Gurobi is needed only with `--solve-rh` to regenerate those schedules.
 
 ## Run

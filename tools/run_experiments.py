@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from schedule_common import parse_rate_gbps
+from schedule_common import SchedulerConfig, load_jobs, parse_rate_gbps, read_schedule, validate_schedule
 
 
 def parse_kv_line(line: str) -> dict[str, str]:
@@ -210,8 +210,33 @@ def prepare_schedule(args: argparse.Namespace, mode: str, out_dir: Path) -> tupl
         source_schedule = args.rolling_horizon_schedule
         if not source_schedule.is_file():
             raise RuntimeError(f"RollingHorizonPRISM schedule does not exist: {source_schedule}")
+        config = SchedulerConfig(
+            hosts=args.hosts,
+            leafs=args.leafs,
+            spines=args.spines,
+            gpus_per_host=args.gpus_per_host,
+            priority_levels=args.priority_levels,
+            confidence_threshold=args.confidence_threshold,
+            proactive_lookahead_sec=args.proactive_lookahead_sec * args.time_scale,
+            alpha_placement=args.alpha_placement,
+            beta_routing=args.beta_routing,
+            gamma_ina=args.gamma_ina,
+            epsilon_link=args.epsilon_link,
+            aggregation_delay_sec=args.aggregation_delay_sec,
+            aggregation_ratio=args.aggregation_ratio,
+            host_rate_gbps=parse_rate_gbps(args.host_rate),
+            spine_rate_gbps=parse_rate_gbps(args.spine_rate),
+            time_scale=args.time_scale,
+            rate_scale=args.rate_scale,
+        )
+        try:
+            entries = read_schedule(source_schedule)
+            jobs = load_jobs(args.trace, args.max_jobs, config)
+            validate_schedule(entries, jobs, config)
+        except ValueError as exc:
+            raise RuntimeError(f"RollingHorizonPRISM schedule is incompatible with this experiment: {exc}") from exc
         shutil.copy2(source_schedule, schedule_path)
-        source_metadata = source_schedule.with_name("solver_metadata.csv")
+        source_metadata = source_schedule.with_name(f"{source_schedule.stem}_metadata.csv")
         if source_metadata.is_file():
             shutil.copy2(source_metadata, metadata_path)
         (schedule_dir / "scheduler.log").write_text(

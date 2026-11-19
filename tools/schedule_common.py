@@ -487,7 +487,10 @@ def schedule_row(entry: ScheduleEntry) -> dict[str, str]:
     row = asdict(entry)
     row["worker_nodes"] = worker_string(entry.worker_nodes)
     for key in ("effective_start_sec", "confidence", "placement_cost", "routing_cost", "ina_cost", "total_cost", "admission_delay_sec"):
-        row[key] = f"{float(row[key]):.6f}"
+        # Preserve release-boundary timing exactly across CSV replay. Fixed
+        # decimal rounding can turn a valid back-to-back reservation into an
+        # apparent GPU overlap after the schedule is reloaded.
+        row[key] = repr(float(row[key]))
     row["tos"] = str(int(row["tos"]))
     return {key: str(row[key]) for key in SCHEDULE_FIELDS}
 
@@ -499,6 +502,38 @@ def write_schedule(path: Path, entries: list[ScheduleEntry]) -> None:
         writer.writeheader()
         for entry in entries:
             writer.writerow(schedule_row(entry))
+
+
+def read_schedule(path: Path) -> list[ScheduleEntry]:
+    """Load a schedule CSV produced by :func:`write_schedule`."""
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+
+    entries: list[ScheduleEntry] = []
+    for row in rows:
+        try:
+            entries.append(
+                ScheduleEntry(
+                    job_id=int(row["job_id"]),
+                    action=row["action"],
+                    effective_start_sec=float(row["effective_start_sec"]),
+                    worker_nodes=parse_node_list(row["worker_nodes"]),
+                    ina_root_type=row["ina_root_type"],
+                    ina_root_id=int(row["ina_root_id"]),
+                    priority_level=int(row["priority_level"]),
+                    tos=int(row["tos"]),
+                    decision=row["decision"],
+                    confidence=float(row["confidence"]),
+                    placement_cost=float(row["placement_cost"]),
+                    routing_cost=float(row["routing_cost"]),
+                    ina_cost=float(row["ina_cost"]),
+                    total_cost=float(row["total_cost"]),
+                    admission_delay_sec=float(row["admission_delay_sec"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid schedule row in {path}: {row}") from exc
+    return entries
 
 
 def write_solver_metadata(path: Path, rows: list[dict[str, object]]) -> None:
