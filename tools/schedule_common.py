@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import csv
 import math
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
+
+INA_SLOTS_PER_ROOT = 2
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,35 @@ def gpu_per_worker(job: Job, config: SchedulerConfig) -> int:
 def entry_end(entry: ScheduleEntry, jobs_by_id: dict[int, Job], config: SchedulerConfig) -> float:
     job = jobs_by_id[entry.job_id]
     return entry.effective_start_sec + job.run_sec + config.aggregation_delay_sec + job.run_sec * max(0.0, config.aggregation_ratio)
+
+
+def ina_interval(entry: ScheduleEntry, jobs_by_id: dict[int, Job], config: SchedulerConfig) -> tuple[int, int]:
+    """Use the simulator's nanosecond time grid for planned slot reservations."""
+    return round(entry.effective_start_sec * 1e9), round(entry_end(entry, jobs_by_id, config) * 1e9)
+
+
+def ina_reservations(
+    entries: Iterable[ScheduleEntry], jobs_by_id: dict[int, Job], config: SchedulerConfig
+) -> dict[tuple[str, int], list[tuple[int, int]]]:
+    reservations: dict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
+    for entry in entries:
+        if entry.ina_root_type in {"leaf", "spine"}:
+            reservations[entry.ina_root_type, entry.ina_root_id].append(ina_interval(entry, jobs_by_id, config))
+    return reservations
+
+
+def ina_slot_overflow(intervals: Iterable[tuple[int, int]]) -> int | None:
+    """Return the first overflow time in ns for half-open reservations."""
+    changes = Counter()
+    for start, end in intervals:
+        changes[start] += 1
+        changes[end] -= 1
+    used = 0
+    for now in sorted(changes):
+        used += changes[now]
+        if used > INA_SLOTS_PER_ROOT:
+            return now
+    return None
 
 
 def placement_cost(workers: tuple[int, ...], config: SchedulerConfig) -> float:
@@ -450,6 +482,11 @@ def validate_schedule(entries: list[ScheduleEntry], jobs: list[Job], config: Sch
         if entry.job_id in seen_jobs:
             raise ValueError(f"duplicate schedule entry for job_id={entry.job_id}")
         seen_jobs.add(entry.job_id)
+
+    for (root_type, root_id), intervals in ina_reservations(entries, jobs_by_id, config).items():
+        overflow = ina_slot_overflow(intervals)
+        if overflow is not None:
+            raise ValueError(f"INA state capacity exceeded at t={overflow / 1e9:.9f} root={root_type}_{root_id}")
 
     times = sorted({entry.effective_start_sec for entry in entries} | {entry_end(entry, jobs_by_id, config) for entry in entries})
     for now in times:

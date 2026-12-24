@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 from schedule_common import (
+    INA_SLOTS_PER_ROOT,
     Job,
     ScheduleEntry,
     SchedulerConfig,
@@ -17,6 +19,9 @@ from schedule_common import (
     clone_entry,
     generate_candidates,
     gpu_per_worker,
+    ina_interval,
+    ina_reservations,
+    ina_slot_overflow,
     leaf_of_host,
     load_jobs,
     validate_schedule,
@@ -181,7 +186,7 @@ def solve_visible(
     for cand in candidates:
         by_job.setdefault(cand.job.job_id, []).append(cand)
     for job in jobs:
-        lhs = gp.quicksum(z[cand.index] for cand in by_job[job.job_id])
+        lhs = gp.quicksum(z[cand.index] for cand in by_job.get(job.job_id, ()))
         if job.job_id in synthetic_ids:
             model.addConstr(lhs <= 1, name=f"soft_assign_{job.job_id}")
         else:
@@ -228,6 +233,24 @@ def solve_visible(
             if terms:
                 model.addConstr(gp.quicksum(terms) + active_links.get(link, 0.0) <= cap, name=f"link_{link}_{now:.6f}")
 
+    # Reserve one state slot per job during its planned interval at the root.
+    reservations = ina_reservations(active_entries, active_jobs_by_id, config)
+    candidate_jobs = {job.job_id: job for job in jobs}
+    root_choices = defaultdict(list)
+    for cand in candidates:
+        entry = cand.entry
+        begin, end = ina_interval(entry, candidate_jobs, config)
+        root_choices[entry.ina_root_type, entry.ina_root_id].append((begin, end, cand.index))
+    for (root_type, root_id), choices in root_choices.items():
+        committed = reservations.get((root_type, root_id), ())
+        # Occupancy can increase only at a candidate or committed start.
+        starts = {begin for begin, _, _ in choices} | {begin for begin, _ in committed}
+        for now in sorted(starts):
+            remaining = INA_SLOTS_PER_ROOT - sum(begin <= now < end for begin, end in committed)
+            terms = [z[index] for begin, end, index in choices if begin <= now < end]
+            if len(terms) > remaining:
+                model.addConstr(gp.quicksum(terms) <= remaining, name=f"ina_{root_type}_{root_id}_{now}")
+
     objective_terms = []
     for cand in candidates:
         benefit = cand.job.intensity * cand.job.rate_gbps * cand.job.run_sec
@@ -268,17 +291,21 @@ def fallback_entry(job: Job, active_entries: list[ScheduleEntry], active_jobs: l
             }
         )
     )
-    for start_time in sorted(set(start_options))[:16]:
+    reservations = ina_reservations(active_entries, active_jobs_by_id, config)
+    current_job = {job.job_id: job}
+    for start_time in sorted(set(start_options)):
         state = SchedulerState(current_time_sec=start_time, active_entries=tuple(active_entries), active_jobs=tuple(active_jobs))
-        candidates = generate_candidates(job, state, config)
-        if candidates:
-            best = candidates[0]
+        for candidate in generate_candidates(job, state, config):
+            interval = ina_interval(candidate, current_job, config)
+            committed = reservations.get((candidate.ina_root_type, candidate.ina_root_id), ())
+            if ina_slot_overflow([*committed, interval]) is not None:
+                continue
             return clone_entry(
-                best,
+                candidate,
                 decision="RH_FALLBACK",
                 effective_start_sec=start_time,
                 admission_delay_sec=max(0.0, start_time - job.submit_sec),
-                total_cost=best.total_cost + max(0.0, start_time - job.submit_sec),
+                total_cost=candidate.total_cost + max(0.0, start_time - job.submit_sec),
             )
     raise RuntimeError(f"no fallback candidate for job_id={job.job_id}")
 

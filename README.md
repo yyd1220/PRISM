@@ -16,6 +16,12 @@ paper's committed RollingHorizonPRISM schedules from `schedules/rolling_horizon/
 Each schedule has a matching per-event solver metadata CSV in the same directory.
 Gurobi is needed only with `--solve-rh` to regenerate those schedules.
 
+RollingHorizonPRISM allows two aggregation-state slots per leaf or spine INA
+root. A job occupies one slot from its planned start through its planned return
+phase. The optimizer and fallback respect this limit. The runner checks bundled
+and external RollingHorizonPRISM schedules against the same limit before replay.
+Slots represent planned concurrent aggregation contexts in the simulator.
+
 ## Run
 
 From this directory, run:
